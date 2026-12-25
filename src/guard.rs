@@ -388,6 +388,26 @@ impl ChatShield {
         if letters.len() >= 10 && letters.iter().filter(|c| c.is_uppercase()).count() * 100 / letters.len() >= 85 {
             return Err("Evite escrever tudo em MAIÚSCULAS.".into());
         }
+        let compact = norm.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        if compact.contains("http://") || compact.contains("https://") || compact.contains("www.") ||
+            compact.matches('.').count() >= 3 && compact.contains(".com")
+        {
+            self.audit(name, "MEDIO", "Possível link suspeito no chat");
+            return Err("Links externos estão bloqueados.".into());
+        }
+        if trimmed.chars().count() >= 12 {
+            let mut run = 1usize;
+            let mut max_run = 1usize;
+            let mut previous: Option<char> = None;
+            for c in trimmed.chars() {
+                if previous == Some(c) { run += 1; max_run = max_run.max(run); }
+                else { run = 1; previous = Some(c); }
+            }
+            if max_run >= 8 {
+                self.audit(name, "MEDIO", "Flood por caracteres repetidos");
+                return Err("Não use caracteres repetidos em excesso.".into());
+            }
+        }
         self.last_ms.insert(k.clone(), now);
         self.last_msg.insert(k.clone(), norm);
         self.strikes.remove(&k);

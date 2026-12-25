@@ -21,7 +21,7 @@ use crate::hud::HeaderLogo;
 use crate::menus::{self, ShopMode};
 use crate::palette::{self, ARCANE_PURPLE, PaletteTheme, ROYAL_GOLD, SOFT_WHITE, TextFont, glyph};
 use crate::ranks;
-use crate::{OP_PERM, PLUGIN_ID, SavedLoc, TpaReq, flush_db, handle_event_notice, with_state};
+use crate::{OP_PERM, PLUGIN_ID, MarketListing, SavedLoc, TpaReq, flush_db, handle_event_notice, with_state};
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -47,6 +47,7 @@ fn hit() {
 fn reply(sender: &CommandSender, theme: PaletteTheme, font: TextFont, icon: &str, msg: &str) {
     if let Some(p) = sender.as_player() {
         p.show_actionbar(palette::toast(theme, font, icon, msg));
+        p.send_system_message(palette::prefix(theme, font, &format!("{icon} {msg}")), false);
     } else {
         sender.send_message(palette::prefix(theme, font, msg));
     }
@@ -87,13 +88,13 @@ pub async fn apply_vanish_fx(server: &Server, p: &Player) {
     p.remove_effect(StatusEffectType::Invisibility);
     p.add_effect(StatusEffectInstance {
         effect_type: StatusEffectType::Invisibility,
-        duration: 999_999,
+        duration: 2_147_483_647,
         amplifier: 1,
         ambient: false,
         show_particles: false,
         show_icon: false,
-    });
-    server.execute_command(format!("effect give {} minecraft:invisibility 30 1 true", p.get_name()), ServerSender::Console).await;
+    }).await;
+    server.execute_command(format!("effect give {} minecraft:invisibility 2147483647 1 true", p.get_name()), ServerSender::Console).await;
 }
 
 pub async fn deliver_kit(p: &Player, raw: &str) -> Result<String, String> {
@@ -1011,6 +1012,53 @@ impl CommandHandler for ClearChatCmd {
         Ok(1)
     }
 }
+
+struct TimeCmd;
+impl CommandHandler for TimeCmd {
+    async fn handle(&self, sender: CommandSender, server: Server, args: ConsumedArgs) -> Result<i32, CommandError> {
+        hit(); staff(&sender).await?;
+        let action = req(&args, "acao")?.to_ascii_lowercase();
+        let command = match action.as_str() {
+            "dia" | "day" => "time set day",
+            "noite" | "night" => "time set night",
+            "amanhecer" | "dawn" => "time set 1000",
+            "meia_noite" | "midnight" => "time set 18000",
+            _ => return Err(err("Use: /tempo dia|noite|amanhecer|meia_noite")),
+        };
+        server.execute_command(command.to_string(), ServerSender::Console).await;
+        let (t, f) = with_state(|s| (s.theme, s.font));
+        reply(&sender, t, f, glyph::STAR, &format!("Tempo: {action}"));
+        Ok(1)
+    }
+}
+
+struct WeatherCmd;
+impl CommandHandler for WeatherCmd {
+    async fn handle(&self, sender: CommandSender, server: Server, args: ConsumedArgs) -> Result<i32, CommandError> {
+        hit(); staff(&sender).await?;
+        let action = req(&args, "acao")?.to_ascii_lowercase();
+        let command = match action.as_str() {
+            "limpo" | "clear" | "sol" => "weather clear",
+            "chuva" | "rain" => "weather rain",
+            "tempestade" | "thunder" => "weather thunder",
+            _ => return Err(err("Use: /clima limpo|chuva|tempestade")),
+        };
+        server.execute_command(command.to_string(), ServerSender::Console).await;
+        let (t, f) = with_state(|s| (s.theme, s.font));
+        reply(&sender, t, f, glyph::GEAR, &format!("Clima: {action}"));
+        Ok(1)
+    }
+}
+
+struct SuicideCmd;
+impl CommandHandler for SuicideCmd {
+    async fn handle(&self, sender: CommandSender, server: Server, _a: ConsumedArgs) -> Result<i32, CommandError> {
+        hit();
+        let p = player_authed(&sender)?;
+        server.execute_command(format!("kill {}", p.get_name()), ServerSender::Console).await;
+        Ok(1)
+    }
+}
 struct SlowChatCmd;
 impl CommandHandler for SlowChatCmd {
     async fn handle(&self, sender: CommandSender, _s: Server, args: ConsumedArgs) -> Result<i32, CommandError> {
@@ -1322,16 +1370,48 @@ impl CommandHandler for PayCmd {
             if s.profile_mut(&pn).balance < amt { (Err("Saldo insuficiente."), s.theme, s.font) }
             else {
                 s.profile_mut(&pn).balance -= amt;
-                s.profile_mut(&tn).balance = s.profile_mut(&tn).balance.saturating_add(amt);
+                let tax = (amt / 20).max(1);
+                let received = amt.saturating_sub(tax);
+                s.profile_mut(&tn).balance = s.profile_mut(&tn).balance.saturating_add(received);
                 s.core.mark(SaveBucket::Economy);
                 (Ok(()), s.theme, s.font)
             }
         });
         r.map_err(err)?;
         if let Some(tg) = server.get_player_by_name(&tn) {
-            tg.show_actionbar(palette::toast(t, f, glyph::STAR, &format!("+${amt} de {pn}!")));
+            let tax = (amt / 20).max(1);
+            let received = amt.saturating_sub(tax);
+            tg.show_actionbar(palette::toast(t, f, glyph::STAR, &format!("+${received} de {pn}! (taxa ${tax})")));
         }
         reply(&sender, t, f, glyph::STAR, &format!("Pagou ${amt} -> {tn}")); Ok(1)
+    }
+}
+
+struct DailyCmd;
+impl CommandHandler for DailyCmd {
+    async fn handle(&self, sender: CommandSender, _server: Server, _a: ConsumedArgs) -> Result<i32, CommandError> {
+        hit();
+        let p = player_authed(&sender)?;
+        let name = p.get_name();
+        let now_secs = now();
+        let (result, t, f) = with_state(|s| {
+            let pr = s.profile_mut(&name);
+            if now_secs.saturating_sub(pr.last_daily) < 86_400 {
+                let left = 86_400 - now_secs.saturating_sub(pr.last_daily);
+                (Err(format!("Recompensa diária disponível em {}h {}m.", left / 3600, (left % 3600) / 60)), s.theme, s.font)
+            } else {
+                let reward = 1_000 + ranks::spec_of(&pr.rank).bonus;
+                pr.last_daily = now_secs;
+                pr.balance = pr.balance.saturating_add(reward);
+                s.core.mark(SaveBucket::Economy);
+                (Ok(reward), s.theme, s.font)
+            }
+        });
+        match result {
+            Ok(reward) => reply(&sender, t, f, glyph::STAR, &format!("Recompensa diária: +${reward}")),
+            Err(wait) => return Err(err(&wait)),
+        }
+        Ok(1)
     }
 }
 struct BalTopCmd;
@@ -1368,6 +1448,98 @@ impl CommandHandler for EcoCmd {
             (b, s.theme, s.font)
         });
         reply(&sender, t, f, glyph::STAR, &format!("{tgt}: ${bal}")); Ok(1)
+    }
+}
+struct MarketCmd;
+impl CommandHandler for MarketCmd {
+    async fn handle(&self, sender: CommandSender, server: Server, args: ConsumedArgs) -> Result<i32, CommandError> {
+        hit();
+        let p = player_authed(&sender)?;
+        let seller = p.get_name();
+        let action = opt(&args, "acao").unwrap_or_else(|| "listar".into()).to_ascii_lowercase();
+        let (t, f) = with_state(|s| (s.theme, s.font));
+
+        match action.as_str() {
+            "vender" => {
+                let item_id = req(&args, "item").map_err(|_| err("Use: /shopping vender <id_item> <quantidade> <preco>"))?;
+                let count: u8 = opt(&args, "quantidade").unwrap_or_else(|| "1".into()).parse().map_err(|_| err("Quantidade inválida."))?;
+                let price: u64 = opt(&args, "preco").unwrap_or_default().parse().map_err(|_| err("Preço inválido."))?;
+                if count == 0 || count > 64 { return Err(err("Quantidade deve estar entre 1 e 64.")); }
+                if price == 0 { return Err(err("O preço deve ser maior que zero.")); }
+
+                let inv = p.get_inventory();
+                let inventory = inv.as_inventory();
+                let available = inventory.count_item(&item_id);
+                if available < count as u32 { return Err(err("Você não possui quantidade suficiente deste item.")); }
+                let left = inventory.remove_by_id(item_id.clone(), count as u32).await;
+                let removed = (count as u32).saturating_sub(left);
+                inv.sync();
+                if removed == 0 { return Err(err("Não foi possível remover o item.")); }
+
+                let (listing_id, listings) = with_state(|s| {
+                    let id = s.market_next_id;
+                    s.market_next_id = s.market_next_id.saturating_add(1);
+                    s.market.push(MarketListing {
+                        id,
+                        seller: seller.clone(),
+                        item_id: item_id.clone(),
+                        count: removed as u8,
+                        price,
+                        created_at: now(),
+                    });
+                    s.core.mark(SaveBucket::Economy);
+                    (id, s.market.len())
+                });
+                reply(&sender, t, f, glyph::STAR, &format!("Anúncio #{listing_id} criado ({removed}x) • ${price} • {listings} anúncios"));
+            }
+            "comprar" => {
+                let listing_id: u64 = opt(&args, "item").unwrap_or_default().parse().map_err(|_| err("Use: /shopping comprar <id>"))?;
+                let listing = with_state(|s| s.market.iter().find(|x| x.id == listing_id).cloned());
+                let listing = listing.ok_or_else(|| err("Anúncio não encontrado."))?;
+                if listing.seller.eq_ignore_ascii_case(&seller) { return Err(err("Você não pode comprar seu próprio anúncio.")); }
+
+                let balance = with_state(|s| s.profile_mut(&seller).balance);
+                if balance < listing.price { return Err(err(&format!("Saldo insuficiente. Preço: ${}", listing.price))); }
+
+                let inventory = p.get_inventory();
+                inventory.give_item(ItemStack::new(&listing.item_id, listing.count), true).await;
+                inventory.sync();
+                with_state(|s| {
+                    s.profile_mut(&seller).balance = s.profile_mut(&seller).balance.saturating_sub(listing.price);
+                    s.profile_mut(&listing.seller).balance = s.profile_mut(&listing.seller).balance.saturating_add(listing.price);
+                    s.market.retain(|x| x.id != listing_id);
+                    s.core.mark(SaveBucket::Economy);
+                });
+                if let Some(seller_player) = server.get_player_by_name(&listing.seller) {
+                    seller_player.show_actionbar(palette::toast(t, f, glyph::STAR, &format!("Venda realizada: {}x {} (+${})", listing.count, listing.item_id, listing.price)));
+                }
+                reply(&sender, t, f, glyph::CHECK, &format!("Comprou {}x {} por ${}", listing.count, listing.item_id, listing.price));
+            }
+            "remover" => {
+                let listing_id: u64 = opt(&args, "item").unwrap_or_default().parse().map_err(|_| err("Use: /shopping remover <id>"))?;
+                let listing = with_state(|s| s.market.iter().find(|x| x.id == listing_id && x.seller.eq_ignore_ascii_case(&seller)).cloned());
+                let listing = listing.ok_or_else(|| err("Anúncio não encontrado ou você não é o vendedor."))?;
+                let inventory = p.get_inventory();
+                inventory.give_item(ItemStack::new(&listing.item_id, listing.count), true).await;
+                inventory.sync();
+                with_state(|s| {
+                    s.market.retain(|x| x.id != listing_id);
+                    s.core.mark(SaveBucket::Economy);
+                });
+                reply(&sender, t, f, glyph::CHECK, &format!("Anúncio #{listing_id} removido."));
+            }
+            "listar" | _ => {
+                let listings = with_state(|s| s.market.clone());
+                if listings.is_empty() {
+                    reply(&sender, t, f, glyph::STAR, "Nenhum item no shopping.");
+                } else {
+                    let lines: Vec<String> = listings.iter().take(20).map(|x| format!("#{} {}x {} — ${} ({})", x.id, x.count, x.item_id, x.price, x.seller)).collect();
+                    let refs: Vec<&str> = lines.iter().map(|x| x.as_str()).collect();
+                    sender.send_message(palette::card(t, f, "Shopping dos Jogadores", &refs));
+                }
+            }
+        }
+        Ok(1)
     }
 }
 struct ShopCmd;
@@ -1536,10 +1708,10 @@ impl CommandHandler for HelpCmd {
         sender.send_message(palette::card(t, f, "Comandos SimpleSMP", &[
             "Geral: /menu • /ajuda • /simplesmp • /hud • /tps",
             "Conta: /register /login /changepass /autologin /logout",
-            "Eco: /shop /sell /sellall /kits /bal /pay /baltop /rank /rankup",
+            "Eco: /shop /sell /sellall /daily /shopping /bal /pay /baltop /rank /rankup",
             "Clãs & Baú: /clan /c <msg> /ec (Baú do Fim virtual)",
             "TP: /spawn /sethome /home /delhome /homes /warp /tpa /back",
-            "Evento & Social: /evento status|entrar /msg /r /afk /report",
+            "Evento & Social: /evento status|entrar /msg /r /afk /report /suicide",
         ])); Ok(1)
     }
 }
@@ -1551,6 +1723,7 @@ impl CommandHandler for StaffHelpCmd {
             "Painéis: /admin • /invsee <nick> • /endersee <nick> • /themes",
             "Evento: /evento setlocal | iniciar <preset> [s] | avancar | parar | premio",
             "Mod: /vanish /gm /tp /tphere /tpall /heal /feed /freeze /unfreeze",
+            "Mundo: /tempo dia|noite /clima limpo|chuva|tempestade",
             "Punição: /kick /ban /unban /mute /unmute /lockchat /cc /slowchat",
             "Segurança: /2fa trocar <old> <new> /opguard /seclog /passe <tag>",
             "Sistema: /eco /setrank /setspawn /setwarp /delwarp /salvar /som /logo /font",
@@ -1626,6 +1799,9 @@ pub async fn register_all(ctx: &Context) {
     reg(ctx, "lockchat", "Travar chat", o1, Command::new(&["lockchat".into()], "LockChat").execute(LockChatCmd)).await;
     reg(ctx, "clearchat", "Limpar chat", o1, Command::new(&["clearchat".into(), "cc".into()], "ClearChat").execute(ClearChatCmd)).await;
     reg(ctx, "slowchat", "SlowChat", o1, Command::new(&["slowchat".into()], "SlowChat").then(CommandNode::argument("segundos", &w).execute(SlowChatCmd))).await;
+    reg(ctx, "tempo", "Tempo do mundo", o2, Command::new(&["tempo".into(), "time".into()], "Tempo").then(CommandNode::argument("acao", &w).execute(TimeCmd))).await;
+    reg(ctx, "clima", "Clima do mundo", o2, Command::new(&["clima".into(), "weather".into()], "Clima").then(CommandNode::argument("acao", &w).execute(WeatherCmd))).await;
+    reg(ctx, "suicide", "Suicídio", a, Command::new(&["suicide".into(), "morrer".into(), "killme".into()], "Suicídio").execute(SuicideCmd)).await;
     reg(ctx, "maintenance", "Manutenção", o3, Command::new(&["maintenance".into(), "manutencao".into()], "Manutenção").execute(MaintCmd)).await;
     reg(ctx, "salvar", "Salvar DB", o2, Command::new(&["salvar".into(), "savedb".into()], "Salvar DB").execute(SaveCmd)).await;
     reg(ctx, "som", "Sons evento", o2, Command::new(&["som".into(), "sounds".into()], "Alterna sons").execute(SoundCmd)).await;
@@ -1658,6 +1834,16 @@ pub async fn register_all(ctx: &Context) {
     reg(ctx, "pay", "Pagar", a, Command::new(&["pay".into(), "pagar".into()], "Pagar").then(CommandNode::argument("jogador", &w).then(CommandNode::argument("valor", &w).execute(PayCmd)))).await;
     reg(ctx, "baltop", "Top Rubis", a, Command::new(&["baltop".into()], "Top Rubis").execute(BalTopCmd)).await;
     reg(ctx, "eco", "Eco", o3, Command::new(&["eco".into()], "Eco").then(CommandNode::argument("acao", &w).then(CommandNode::argument("jogador", &w).then(CommandNode::argument("valor", &w).execute(EcoCmd))))).await;
+    reg(ctx, "daily", "Recompensa diária", a, Command::new(&["daily".into(), "diario".into(), "recompensa".into()], "Recompensa diária").execute(DailyCmd)).await;
+    reg(ctx, "shopping", "Shopping dos jogadores", a, Command::new(&["shopping".into(), "mercado".into(), "market".into()], "Shopping")
+        .execute(MarketCmd)
+        .then(CommandNode::argument("acao", &w)
+            .execute(MarketCmd)
+            .then(CommandNode::argument("item", &w)
+                .execute(MarketCmd)
+                .then(CommandNode::argument("quantidade", &w)
+                    .execute(MarketCmd)
+                    .then(CommandNode::argument("preco", &w).execute(MarketCmd)))))).await;
     reg(ctx, "shop", "Loja", a, Command::new(&["shop".into(), "loja".into()], "Loja").execute(ShopCmd)).await;
     reg(ctx, "sell", "Vender mão", a, Command::new(&["sell".into(), "vender".into()], "Vender mão").execute(SellCmd)).await;
     reg(ctx, "sellall", "Vender tudo", a, Command::new(&["sellall".into(), "vendertudo".into()], "Vender tudo").execute(SellAllCmd)).await;

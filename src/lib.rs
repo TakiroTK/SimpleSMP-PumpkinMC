@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 use engine::{CoreEngine, PerfMonitor, SaveBucket};
@@ -59,6 +60,40 @@ pub struct TpaReq {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct MarketListing {
+    pub id: u64,
+    pub seller: String,
+    pub item_id: String,
+    pub count: u8,
+    pub price: u64,
+    pub created_at: u64,
+}
+
+impl Default for MarketListing {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            seller: String::new(),
+            item_id: String::new(),
+            count: 1,
+            price: 0,
+            created_at: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AntiMoveSample {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub world: String,
+    pub time_ms: u128,
+    pub strikes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlayerProfile {
     pub balance: u64,
     pub rank: String,
@@ -79,6 +114,7 @@ pub struct PlayerProfile {
     pub last_loc: Option<SavedLoc>,
     pub last_reply: Option<String>,
     pub kit_cd: HashMap<String, u64>,
+    pub last_daily: u64,
 }
 
 impl Default for PlayerProfile {
@@ -103,6 +139,7 @@ impl Default for PlayerProfile {
             last_loc: None,
             last_reply: None,
             kit_cd: HashMap::new(),
+            last_daily: 0,
         }
     }
 }
@@ -124,6 +161,8 @@ struct PersistentDb {
     font: TextFont,
     logo: HeaderLogo,
     sound_enabled: bool,
+    market: Vec<MarketListing>,
+    market_next_id: u64,
 }
 
 impl Default for PersistentDb {
@@ -143,6 +182,8 @@ impl Default for PersistentDb {
             font: TextFont::SmallCaps,
             logo: HeaderLogo::SimpleRoyal,
             sound_enabled: true,
+            market: Vec::new(),
+            market_next_id: 1,
         }
     }
 }
@@ -164,6 +205,9 @@ pub struct SimpleState {
     pub vaults: HashMap<String, Vec<Option<StoredItem>>>,
     pub tpa: HashMap<String, TpaReq>,
     pub pass_secret: String,
+    pub market: Vec<MarketListing>,
+    pub market_next_id: u64,
+    pub anti_move: HashMap<String, AntiMoveSample>,
 }
 
 impl Default for SimpleState {
@@ -185,6 +229,9 @@ impl Default for SimpleState {
             vaults: HashMap::new(),
             tpa: HashMap::new(),
             pass_secret: crypto::random_hex::<24>(),
+            market: Vec::new(),
+            market_next_id: 1,
+            anti_move: HashMap::new(),
         }
     }
 }
@@ -241,6 +288,8 @@ impl SimpleState {
             font: self.font,
             logo: self.logo,
             sound_enabled: self.core.sound_enabled,
+            market: self.market.clone(),
+            market_next_id: self.market_next_id,
         }
     }
 
@@ -269,6 +318,8 @@ impl SimpleState {
         self.font = db.font;
         self.logo = db.logo;
         self.core.sound_enabled = db.sound_enabled;
+        self.market = db.market;
+        self.market_next_id = db.market_next_id.max(1);
     }
 }
 
@@ -433,6 +484,10 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
             }
         }
 
+        if with_state(|s| s.profile_mut(&name).vanished) {
+            cmds::apply_vanish_fx(&server, &player).await;
+        }
+
         let _ = event.update(|ev| {
             ev.join_message = palette::prefix(theme, font, &format!("{name} entrou no SimpleSMP."));
         });
@@ -483,6 +538,56 @@ impl EventHandler<PlayerMoveEvent> for MoveGuard {
                     player.teleport((l.x, l.y, l.z), Some(l.yaw), Some(l.pitch), w).await;
                 }
             }
+            return;
+        }
+
+        if with_state(|s| s.profile_mut(&name).vanished) {
+            return;
+        }
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let world_name = player.get_world().get_name();
+        let violation = with_state(|s| {
+            let k = name.to_ascii_lowercase();
+            let sample = s.anti_move.get(&k).cloned();
+            let mut strikes = sample.as_ref().map(|x| x.strikes).unwrap_or(0);
+
+            if let Some(last) = sample {
+                if last.world == world_name {
+                    let dx = pos.0 - last.x;
+                    let dy = pos.1 - last.y;
+                    let dz = pos.2 - last.z;
+                    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let elapsed = now_ms.saturating_sub(last.time_ms).max(1);
+
+                    // Reject impossible movement in less than one second.
+                    // 18 blocks allows for fast vehicles and large client corrections.
+                    if elapsed < 1000 && distance > 18.0 {
+                        strikes = strikes.saturating_add(1);
+                        s.shield.audit(&name, "ALTO", format!("AntiCheat: movimento impossivel ({distance:.1} blocos)"));
+                    } else if elapsed >= 1000 {
+                        strikes = strikes.saturating_sub(1);
+                    }
+                }
+            }
+
+            s.anti_move.insert(k, AntiMoveSample {
+                x: pos.0,
+                y: pos.1,
+                z: pos.2,
+                world: world_name,
+                time_ms: now_ms,
+                strikes,
+            });
+            strikes >= 5
+        });
+
+        if violation {
+            let _ = event.update(|ev| ev.cancelled = true);
+            server.execute_command(format!("kick {name} AntiCheat: movimento impossível detectado"), ServerSender::Console).await;
         }
     }
 }
