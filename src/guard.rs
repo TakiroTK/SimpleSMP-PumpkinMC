@@ -201,7 +201,6 @@ impl AuthGuard {
         Ok(next)
     }
 
-    /// Configura 2FA na primeira vez (retorna código de recuperação) ou verifica PIN/TOTP/Recovery existente.
     pub fn setup_or_verify_2fa(&mut self, name: &str, token: &str) -> Result<Option<String>, String> {
         let k = name.to_ascii_lowercase();
         if self.stage(&k) != AuthStage::Need2FA {
@@ -365,11 +364,18 @@ impl ChatShield {
         if let Some(&prev) = self.last_ms.get(&k)
             && now.saturating_sub(prev) < gap
         {
-            let st = self.strikes.entry(k.clone()).or_insert(0);
-            *st += 1;
-            if *st >= 6 {
+            let overflow = {
+                let st = self.strikes.entry(k.clone()).or_insert(0);
+                *st += 1;
+                if *st >= 6 {
+                    *st = 0;
+                    true
+                } else {
+                    false
+                }
+            };
+            if overflow {
                 self.audit(name, "MEDIO", "Flood no chat");
-                *st = 0;
             }
             let wait = (gap.saturating_sub(now.saturating_sub(prev)) as f64) / 1000.0;
             return Err(format!("Aguarde {wait:.1}s para falar novamente."));
@@ -383,7 +389,7 @@ impl ChatShield {
             return Err("Evite escrever tudo em MAIÚSCULAS.".into());
         }
         self.last_ms.insert(k.clone(), now);
-        self.last_msg.insert(k, norm);
+        self.last_msg.insert(k.clone(), norm);
         self.strikes.remove(&k);
         Ok(())
     }
