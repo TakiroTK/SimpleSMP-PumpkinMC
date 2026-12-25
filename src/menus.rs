@@ -460,10 +460,16 @@ impl EventHandler<InventoryClickEvent> for MenuClickHandler {
                         }
                     }
                     14 => {
-                        let (pos, yaw, pitch, w) = (player.get_position(), player.get_yaw(), player.get_pitch(), player.get_world());
+                        let pos = player.get_position();
+                        let yaw = player.get_yaw();
+                        let pitch = player.get_pitch();
+                        let world_name = player.get_world().get_name();
                         for pl in server.get_all_players() {
-                            if pl.get_name() != name && with_state(|s| s.auth.is_authed(&pl.get_name())) {
-                                pl.teleport(pos, Some(yaw), Some(pitch), w.clone()).await;
+                            if pl.get_name() != name
+                                && with_state(|s| s.auth.is_authed(&pl.get_name()))
+                                && let Some(w) = server.get_world_by_name(&world_name)
+                            {
+                                pl.teleport(pos, Some(yaw), Some(pitch), w).await;
                                 pl.show_actionbar(palette::toast(t, f, glyph::BOLT, "Puxado para o evento!"));
                             }
                         }
