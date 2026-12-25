@@ -19,7 +19,7 @@ use crate::guard::{self, Account, AuthGuard, AuthStage};
 use crate::guilds::GuildRole;
 use crate::hud::HeaderLogo;
 use crate::menus::{self, ShopMode};
-use crate::palette::{self, ARCANE_PURPLE, OK_GREEN, PaletteTheme, ROYAL_GOLD, SOFT_WHITE, TextFont, glyph};
+use crate::palette::{self, ARCANE_PURPLE, PaletteTheme, ROYAL_GOLD, SOFT_WHITE, TextFont, glyph};
 use crate::ranks;
 use crate::{OP_PERM, PLUGIN_ID, SavedLoc, TpaReq, flush_db, handle_event_notice, with_state};
 
@@ -150,17 +150,19 @@ pub async fn try_rankup(p: &Player, server: &Server) -> String {
     let (res, theme, font, snd) = with_state(|s| {
         let out = {
             let pr = s.profile_mut(&name);
-            let Some(next) = ranks::next_of(&pr.rank) else {
-                return Err("Você já está no topo: Coroa Real!".to_string());
-            };
-            if pr.balance < next.cost {
-                Err(format!("Faltam Rubis p/ {}: custa ${} (saldo ${}).", next.name, next.cost, pr.balance))
-            } else {
-                pr.balance -= next.cost;
-                pr.rank = next.name.into();
-                pr.rank_weight = next.weight;
-                pr.rank_xp = pr.rank_xp.max(next.xp_req);
-                Ok((next.name, next.cost))
+            match ranks::next_of(&pr.rank) {
+                None => Err("Você já está no topo: Coroa Real!".to_string()),
+                Some(next) if pr.balance < next.cost => Err(format!(
+                    "Faltam Rubis p/ {}: custa ${} (saldo ${}).",
+                    next.name, next.cost, pr.balance
+                )),
+                Some(next) => {
+                    pr.balance -= next.cost;
+                    pr.rank = next.name.into();
+                    pr.rank_weight = next.weight;
+                    pr.rank_xp = pr.rank_xp.max(next.xp_req);
+                    Ok((next.name, next.cost))
+                }
             }
         };
         if out.is_ok() {
