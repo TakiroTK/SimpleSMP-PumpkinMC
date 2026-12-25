@@ -1,0 +1,34 @@
+name: Build SimpleSMP
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - '.cargo/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar Rust wasm32-wasip3
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip3
+      - name: Compilar plugin (release)
+        run: cargo build --release
+      - name: Empacotar SimpleSMP.wasm
+        run: |
+          mkdir -p dist
+          cp target/wasm32-wasip3/release/simple_smp.wasm dist/SimpleSMP.wasm
+          (cd dist && sha256sum SimpleSMP.wasm > SimpleSMP.wasm.sha256)
+          cat dist/SimpleSMP.wasm.sha256
+      - name: Enviar Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SimpleSMP-plugin
+          path: dist/
