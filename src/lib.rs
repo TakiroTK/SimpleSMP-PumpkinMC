@@ -12,7 +12,6 @@ pub mod ranks;
 
 use pumpkin_plugin_api::{
     Context, Plugin, PluginMetadata, Server,
-    common::GameMode,
     events::{
         BlockBreakEvent, BlockPlaceEvent, EventHandler, EventPriority, EventRef, PlayerChatEvent,
         PlayerDeathEvent, PlayerInteractEvent, PlayerJoinEvent, PlayerLeaveEvent,
@@ -469,7 +468,9 @@ impl EventHandler<PlayerMoveEvent> for MoveGuard {
     async fn handle(&self, server: Server, event: EventRef<'_, PlayerMoveEvent>) {
         let (player, name, pos) = {
             let Ok(ev) = event.get() else { return; };
-            (ev.player, ev.player.get_name(), ev.player.get_position())
+            let n = ev.player.get_name();
+            let p = ev.player.get_position();
+            (ev.player, n, p)
         };
         let (blocked, lp) = with_state(|s| (s.is_blocked(&name), s.auth.lock_locs.get(&name.to_ascii_lowercase()).cloned()));
         if blocked {
@@ -596,7 +597,8 @@ impl EventHandler<PlayerChatEvent> for ChatHandler {
     async fn handle(&self, server: Server, event: EventRef<'_, PlayerChatEvent>) {
         let (player, name, msg) = {
             let Ok(ev) = event.get() else { return; };
-            (ev.player, ev.player.get_name(), ev.message)
+            let n = ev.player.get_name();
+            (ev.player, n, ev.message)
         };
         let is_op = player.has_permission(OP_PERM.to_string()).await;
         let (authed, frozen, muted, locked, rank, clan, theme, font, fw_err) = with_state(|s| {
@@ -700,7 +702,6 @@ impl Plugin for SimpleSmp {
             let max_p = server.get_max_players() as usize;
             let online = players.len();
 
-            // 1. Timeout Anti-Bot (90s) + Anti-ForceOP contínuo
             let mut kicks = Vec::new();
             let mut force_ops = Vec::new();
             for p in &players {
@@ -742,7 +743,6 @@ impl Plugin for SimpleSmp {
                     .await;
             }
 
-            // 2. Tick de Eventos, ClearLag automático, limpeza, auto-save e métricas
             let (ev_notice, clearlag_act, should_ui, frame, tps, high_load, theme, eff_theme, font, logo, ev_banner, ev_chip, pending, should_flush, snd) =
                 with_state(|s| {
                     s.perf.sample(mspt);
